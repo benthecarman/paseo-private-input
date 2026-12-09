@@ -3,7 +3,7 @@
   "name": "Private Input",
   "description": "Private inline secret input cards for coding agents",
   "icon": "assets/icon.png",
-  "media": [],
+  "media": ["assets/screenshot.png"],
   "requirements": {
     "paseo": ">=0.20.3"
   }
