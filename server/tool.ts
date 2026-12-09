@@ -1,5 +1,8 @@
-import type { PaseoApi } from "@getpaseo/client";
-import { defineAgentTool, type AgentToolDefinition } from "@getpaseo/plugin/server";
+import {
+  defineAgentTool,
+  type AgentToolContext,
+  type AgentToolDefinition,
+} from "@getpaseo/plugin/server";
 import { z } from "zod";
 import {
   DEFAULT_REQUEST_TIMEOUT_MS,
@@ -101,7 +104,7 @@ function formatOutcomeText(outcome: RequestSecretOutcome): string {
 
 export function createRequestSecretTool(
   manager: SecretRequestManager,
-  onPaseo?: (paseo: PaseoApi) => void,
+  onPaseo?: (paseo: AgentToolContext["paseo"]) => void,
 ): AgentToolDefinition {
   return defineAgentTool({
     name: "request_secret",

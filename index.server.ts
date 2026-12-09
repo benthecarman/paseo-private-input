@@ -1,5 +1,4 @@
-import type { PaseoApi } from "@getpaseo/client";
-import type { PluginServerContext } from "@getpaseo/plugin/server";
+import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import {
   SECRET_REQUEST_TIMELINE_KIND,
   SECRET_REQUEST_TIMELINE_VERSION,
@@ -15,7 +14,7 @@ export default function contribute(server: PluginServerContext) {
   const store = createSecretFileStore();
   const stopSweep = store.startSweepScheduler();
 
-  let latestPaseo: PaseoApi | null = null;
+  let latestPaseo: PluginHandlerContext["paseo"] | null = null;
 
   const manager = new SecretRequestManager(store, {
     async appendTimeline(agentId: string, id: string, data: SecretRequestTimelineData) {
