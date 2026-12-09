@@ -2,6 +2,7 @@
   "id": "paseo-private-input",
   "name": "Private Input",
   "description": "Private inline secret input cards for coding agents",
+  "icon": "assets/icon.png",
   "media": [],
   "requirements": {
     "paseo": ">=0.20.3"
