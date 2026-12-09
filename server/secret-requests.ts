@@ -3,6 +3,7 @@ import {
   SECRET_REQUEST_DEFAULT_PLACEHOLDER,
   SECRET_REQUEST_FAILURE_MESSAGES,
   SECRET_REQUEST_UNSAVED_NOTE,
+  formatManualSecretMessage,
   parseHttpUrl,
   type AnswerSecretRequestInput,
   type AnswerSecretRequestOutput,
@@ -40,6 +41,7 @@ export type RequestSecretOutcome =
 
 export interface SecretRequestHost {
   appendTimeline(agentId: string, id: string, data: SecretRequestTimelineData): Promise<void>;
+  sendAgentMessage(agentId: string, message: string): Promise<void>;
   notify(input: {
     readonly title: string;
     readonly body: string;
@@ -349,7 +351,7 @@ export class SecretRequestManager {
       requestId,
       label,
       reason:
-        "Enter a value privately. Only the temporary file path will be inserted into your message.",
+        "Enter a value privately. Only the temporary file path will be sent to the agent.",
       placeholder: SECRET_REQUEST_DEFAULT_PLACEHOLDER,
       status: "pending",
       mode: "manual",
@@ -503,6 +505,16 @@ export class SecretRequestManager {
 
     this.settled.set(entry.requestId, { status: "saved", file: fileResult! });
     entry.resolve({ status: "saved", file: fileResult! });
+    if (entry.data.mode === "manual") {
+      try {
+        await this.host.sendAgentMessage(
+          entry.agentId,
+          formatManualSecretMessage(entry.data.label, fileResult!),
+        );
+      } catch (error) {
+        console.error("[paseo-private-input] Could not send manual secret message:", error);
+      }
+    }
     return {
       ok: true,
       status: "saved",

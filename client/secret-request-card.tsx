@@ -1,6 +1,5 @@
 import {
   openExternalUrl,
-  useComposers,
   useRpc,
   type PluginTimelineItemProps,
 } from "@getpaseo/plugin/client";
@@ -10,7 +9,6 @@ import { Pressable, Text, View, type TextInput as NativeTextInput } from "react-
 import {
   answerSecretRequestRpc,
   buildSecretRequestAnswerInput,
-  formatManualSecretComposerSnippet,
   secretRequestDisplay,
   secretRequestFailureMessage,
   secretRequestInputs,
@@ -91,7 +89,6 @@ function PendingSecretRequestForm({
   compact,
 }: PendingSecretRequestFormProps) {
   const answerRequest = useRpc(answerSecretRequestRpc);
-  const composers = useComposers({ agentId });
 
   const inputs = useMemo(() => secretRequestInputs(data), [data]);
   const multiple = data.fields !== undefined;
@@ -270,15 +267,6 @@ function PendingSecretRequestForm({
       if (result.ok) {
         setValues({});
         setRevealed({});
-        if (result.status === "saved" && result.mode === "manual" && result.file !== undefined) {
-          const composer = composers[0];
-          if (composer !== undefined) {
-            const snippet = formatManualSecretComposerSnippet(result.label, result.file);
-            const prefix = composer.prompt.length > 0 && !/\s$/.test(composer.prompt) ? "\n" : "";
-            composer.insertText(`${prefix}${snippet}\n`);
-            void composer.focus().catch(() => {});
-          }
-        }
         return;
       }
       setError(secretRequestFailureMessage(result));
@@ -354,17 +342,18 @@ function PendingSecretRequestForm({
     );
   };
 
+  const saveLabel = data.mode === "manual" ? "Save & send" : "Save securely";
   const saveDisabled = submitting || !canSave;
   const saveButton = (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel="Save securely"
+      accessibilityLabel={saveLabel}
       accessibilityState={{ disabled: saveDisabled }}
       disabled={saveDisabled}
       style={[styles.saveButton, saveDisabled ? styles.saveButtonDisabled : null]}
       onPress={() => void send({ type: "save", values })}
     >
-      <Text style={styles.saveButtonText}>Save securely</Text>
+      <Text style={styles.saveButtonText}>{saveLabel}</Text>
     </Pressable>
   );
 

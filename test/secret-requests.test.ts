@@ -27,6 +27,7 @@ interface TimelineUpdate {
 
 function createFakeHost(options?: { failNextAppend?: boolean }) {
   const updates: TimelineUpdate[] = [];
+  const sentMessages: Array<{ agentId: string; message: string }> = [];
   const notifications: Array<{ title: string; body: string; key: string; agentId: string }> = [];
   let failNext = options?.failNextAppend ?? false;
 
@@ -38,6 +39,9 @@ function createFakeHost(options?: { failNextAppend?: boolean }) {
       }
       updates.push({ agentId, id, data });
     },
+    async sendAgentMessage(agentId, message) {
+      sentMessages.push({ agentId, message });
+    },
     async notify(input) {
       notifications.push(input);
     },
@@ -46,6 +50,7 @@ function createFakeHost(options?: { failNextAppend?: boolean }) {
   return {
     host,
     updates,
+    sentMessages,
     notifications,
     setFailNextAppend(value: boolean) {
       failNext = value;
@@ -265,7 +270,7 @@ test("decline, abort, timeout, timeline rollback, and pasted value mode behave c
     assert.ok("file" in saved);
     assert.equal(await readFile(saved.file, "utf8"), "second-attempt");
 
-    // 6. Manual /secret request returns mode "manual" and file path.
+    // 6. Manual /secret request saves privately and sends only the file path to the agent.
     const manual = await manager.createManualRequest({
       agentId: "agent-3",
       label: "Cloudflare token",
@@ -280,6 +285,10 @@ test("decline, abort, timeout, timeline rollback, and pasted value mode behave c
       assert.equal(manualSaved.mode, "manual");
       assert.ok(manualSaved.file);
       assert.equal(await readFile(manualSaved.file, "utf8"), "cf-secret");
+      assert.equal(fake.sentMessages.length, 1);
+      assert.equal(fake.sentMessages[0]!.agentId, "agent-3");
+      assert.equal(fake.sentMessages[0]!.message.includes(manualSaved.file), true);
+      assert.equal(fake.sentMessages[0]!.message.includes("cf-secret"), false);
     }
   } finally {
     await rm(tempRoot, { recursive: true, force: true });

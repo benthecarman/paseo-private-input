@@ -294,8 +294,8 @@ export function buildSecretRequestAnswerInput(
   return { ...base, answer: { type: "save", values: Object.fromEntries(entries) } };
 }
 
-/** Safe reference inserted into the composer for proactive /secret submissions. */
-export function formatManualSecretComposerSnippet(label: string, file: string): string {
+/** Safe message sent to the agent for proactive /secret submissions. */
+export function formatManualSecretMessage(label: string, file: string): string {
   return `I saved "${label}" privately to \`${file}\` (readable for 24 hours). Read it only inside commands and never print or echo its contents.`;
 }
 

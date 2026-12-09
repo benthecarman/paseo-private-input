@@ -29,6 +29,12 @@ export default function contribute(server: PluginServerContext) {
         data,
       });
     },
+    async sendAgentMessage(agentId: string, message: string) {
+      if (latestPaseo === null) {
+        throw new Error("Daemon client is not ready");
+      }
+      await latestPaseo.agents.ref(agentId).send(message, { activeTurnBehavior: "queue" });
+    },
     async notify({ title, body, key, agentId }) {
       await server.notifications.send({
         title,

@@ -6,7 +6,7 @@ When an interactive agent needs a credential, it calls the attached `request_sec
 
 Values entered in the card are sent directly to the plugin process on the daemon and written atomically to owner-only files (`0600`) inside an owner-only directory (`0700`) under the Paseo daemon home. The agent receives only the temporary file path so its shell commands can read the credential without the raw value ever entering the conversation transcript or model context. Once answered, the card collapses into a single status line.
 
-You can also open a private card proactively in any agent chat with the `/secret [label]` slash command or the "Provide secret privately" Command Center action. Saving inserts only the temporary file path into the composer.
+You can also open a private card proactively in any agent chat with the `/secret [label]` slash command or the "Provide secret privately" Command Center action. Saving sends only the temporary file path to the agent.
 
 ## Requirements
 
