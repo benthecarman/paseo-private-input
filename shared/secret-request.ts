@@ -5,13 +5,19 @@ export const SECRET_REQUEST_TIMELINE_KIND = "secret-request";
 export const SECRET_REQUEST_TIMELINE_VERSION = 1;
 export const SECRET_REQUEST_DEFAULT_PLACEHOLDER = "Paste the secret";
 
+export const MAX_SECRET_VALUE_LENGTH = 64 * 1024;
+export const MAX_LABEL_LENGTH = 200;
+export const MAX_REASON_LENGTH = 2_000;
+export const MAX_URL_LENGTH = 2_048;
+export const MAX_PLACEHOLDER_LENGTH = 200;
+
 export const secretRequestFieldSchema = z.object({
   name: z
     .string()
     .min(1)
     .regex(/^[A-Za-z][A-Za-z0-9_]{0,31}$/),
-  label: z.string().min(1),
-  placeholder: z.string().min(1).optional(),
+  label: z.string().min(1).max(MAX_LABEL_LENGTH),
+  placeholder: z.string().min(1).max(MAX_PLACEHOLDER_LENGTH).optional(),
   secret: z.boolean().optional(),
 });
 export type SecretRequestField = z.infer<typeof secretRequestFieldSchema>;
@@ -57,6 +63,7 @@ export const SECRET_REQUEST_FAILURE_MESSAGES = {
   store_failed: "Could not store the secret.",
   record_failed: "Saved the secret, but could not update the request.",
   blank_value: "Enter a value before saving.",
+  value_too_large: "This value is too large to save.",
 } as const;
 
 export type SecretRequestFailureReason = keyof typeof SECRET_REQUEST_FAILURE_MESSAGES;
@@ -69,9 +76,10 @@ export const secretRequestFailureReasonSchema = z.enum([
   "store_failed",
   "record_failed",
   "blank_value",
+  "value_too_large",
 ]);
 
-const trimmedNonEmptyString = z.string().trim().min(1);
+const trimmedNonEmptyString = z.string().trim().min(1).max(MAX_SECRET_VALUE_LENGTH);
 
 export const secretRequestAnswerPayloadSchema = z.union([
   z.object({
@@ -101,8 +109,6 @@ export const answerSecretRequestRpc = defineRpc({
       status: z.enum(["saved", "declined"]),
       label: z.string().min(1),
       mode: secretRequestModeSchema,
-      file: z.string().min(1).optional(),
-      files: z.record(z.string(), z.string().min(1)).optional(),
     }),
     z.object({
       ok: z.literal(false),
@@ -119,7 +125,7 @@ export const createManualSecretRequestRpc = defineRpc({
   name: "secret-request.create-manual",
   input: z.object({
     agentId: z.string().min(1),
-    label: z.string().optional(),
+    label: z.string().max(MAX_LABEL_LENGTH).optional(),
   }),
   output: z.object({
     requestId: z.string().min(1),
@@ -168,10 +174,12 @@ function trimEmphasis(link: string, before: string): string {
 
 /** Finds a single distinct http(s) link inside `reason` when `url` was omitted. */
 export function extractReasonLink(reason: string): string | undefined {
-  const raw = Array.from(reason.matchAll(REASON_LINK), (match) => {
+  if (reason.length === 0 || !reason.includes("http")) return undefined;
+  const bounded = reason.length > MAX_REASON_LENGTH ? reason.slice(0, MAX_REASON_LENGTH) : reason;
+  const raw = Array.from(bounded.matchAll(REASON_LINK), (match) => {
     const [, ticked, angled, target, bare] = match;
     if (bare === undefined) return ticked ?? angled ?? target ?? "";
-    const before = reason.slice(0, match.index);
+    const before = bounded.slice(0, match.index);
     let link = trimPunctuation(bare);
     for (let next = trimEmphasis(link, before); next !== link; next = trimEmphasis(link, before)) {
       link = next;
@@ -294,9 +302,19 @@ export function buildSecretRequestAnswerInput(
   return { ...base, answer: { type: "save", values: Object.fromEntries(entries) } };
 }
 
+/** Safe single-line label sanitization for messages sent back to an agent. */
+export function sanitizeSingleLineLabel(label: string): string {
+  return label
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/["`]/g, "'")
+    .trim()
+    .slice(0, MAX_LABEL_LENGTH);
+}
+
 /** Safe message sent to the agent for proactive /secret submissions. */
 export function formatManualSecretMessage(label: string, file: string): string {
-  return `I saved "${label}" privately to \`${file}\` (readable for 24 hours). Read it only inside commands and never print or echo its contents.`;
+  const safeLabel = sanitizeSingleLineLabel(label) || "Private secret";
+  return `I saved "${safeLabel}" privately to \`${file}\` (readable for 24 hours). Read it only inside commands and never print or echo its contents.`;
 }
 
 const SAFE_FAILURE_MESSAGES = new Set<string>(Object.values(SECRET_REQUEST_FAILURE_MESSAGES));

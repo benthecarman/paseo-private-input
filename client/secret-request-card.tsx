@@ -25,6 +25,16 @@ import {
  * and the single RPC payload: they are never logged, stored in chat history, or retained after
  * submission.
  */
+const SETTLED_ROW_STYLE = {
+  flexDirection: "row" as const,
+  alignItems: "center" as const,
+  gap: 8,
+  paddingVertical: 6,
+  paddingHorizontal: 4,
+};
+
+const FLEX_ONE = { flex: 1 };
+
 export function SecretRequestCard({
   agentId,
   item,
@@ -50,15 +60,7 @@ export function SecretRequestCard({
     display.outcome === "saved" ? theme.colors.statusSuccess : theme.colors.foregroundMuted;
 
   return (
-    <View
-      style={{
-        flexDirection: "row",
-        alignItems: "center",
-        gap: 8,
-        paddingVertical: 6,
-        paddingHorizontal: 4,
-      }}
-    >
+    <View style={SETTLED_ROW_STYLE}>
       <Icon name={iconName} size={14} color={iconColor} />
       <Text
         style={{
@@ -176,8 +178,11 @@ function PendingSecretRequestForm({
         alignItems: "center" as const,
         borderRadius: 8,
         borderWidth: 1,
-        borderColor: error !== null ? theme.colors.statusDanger : theme.colors.border,
+        borderColor: theme.colors.border,
         backgroundColor: theme.colors.surface2,
+      },
+      inputWrapError: {
+        borderColor: theme.colors.statusDanger,
       },
       input: {
         flex: 1,
@@ -251,7 +256,7 @@ function PendingSecretRequestForm({
         fontWeight: "500" as const,
       },
     }),
-    [theme, compact, error],
+    [theme, compact],
   );
 
   const send = async (reply: SecretRequestReply) => {
@@ -285,7 +290,7 @@ function PendingSecretRequestForm({
     const value = secretRequestValue(values, input.key);
 
     return (
-      <View style={styles.inputWrap}>
+      <View style={[styles.inputWrap, error !== null ? styles.inputWrapError : null]}>
         <TextInput
           ref={(node) => {
             inputRefs.current[index] = node;
@@ -308,9 +313,12 @@ function PendingSecretRequestForm({
           importantForAutofill="no"
           spellCheck={false}
           returnKeyType={isLast ? "done" : "next"}
-          onSubmitEditing={() => {
+          onSubmitEditing={(event) => {
+            const latestText = event.nativeEvent.text;
+            const nextValues =
+              typeof latestText === "string" ? { ...values, [input.key]: latestText } : values;
             if (isLast) {
-              void send({ type: "save", values });
+              void send({ type: "save", values: nextValues });
             } else {
               inputRefs.current[index + 1]?.focus();
             }
@@ -407,7 +415,7 @@ function PendingSecretRequestForm({
         </View>
       ) : (
         <View style={styles.inlineRow}>
-          <View style={{ flex: 1 }}>{renderFieldInput(inputs[0]!, 0)}</View>
+          <View style={FLEX_ONE}>{renderFieldInput(inputs[0]!, 0)}</View>
           {saveButton}
         </View>
       )}

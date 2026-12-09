@@ -1,24 +1,31 @@
 import { createHash, randomBytes } from "node:crypto";
 import {
+  MAX_LABEL_LENGTH,
+  MAX_PLACEHOLDER_LENGTH,
+  MAX_REASON_LENGTH,
+  MAX_SECRET_VALUE_LENGTH,
+  MAX_URL_LENGTH,
   SECRET_REQUEST_DEFAULT_PLACEHOLDER,
   SECRET_REQUEST_FAILURE_MESSAGES,
   SECRET_REQUEST_UNSAVED_NOTE,
   formatManualSecretMessage,
   parseHttpUrl,
+  sanitizeSingleLineLabel,
   type AnswerSecretRequestInput,
   type AnswerSecretRequestOutput,
   type SecretRequestFailureReason,
   type SecretRequestField,
   type SecretRequestTimelineData,
 } from "../shared/secret-request.ts";
-import type { SecretFileStore } from "./secret-store.ts";
+import { DEFAULT_SECRET_TTL_MS, type SecretFileStore } from "./secret-store.ts";
 
 // Paseo imposes a 10-minute ceiling on plugin agent tool calls; default slightly below that so
 // timeouts resolve cleanly inside the tool and close the card before transport cancellation.
 export const DEFAULT_REQUEST_TIMEOUT_MS = 9 * 60 * 1000;
 export const MAX_REQUEST_TIMEOUT_MS = 580_000;
 export const MIN_REQUEST_TIMEOUT_MS = 1_000;
-const MANUAL_REQUEST_TTL_MS = 24 * 60 * 60 * 1000;
+const MANUAL_REQUEST_TTL_MS = DEFAULT_SECRET_TTL_MS;
+const MAX_SETTLED_RECORDS = 1_000;
 
 export interface RequestSecretToolInput {
   readonly label: string;
@@ -58,14 +65,24 @@ interface PendingRequest {
   readonly promise: Promise<RequestSecretOutcome>;
   readonly resolve: (outcome: RequestSecretOutcome) => void;
   timer: ReturnType<typeof setTimeout> | null;
+  waiters: number;
   answering: boolean;
   closed: boolean;
 }
 
 type SettledRecord =
-  | { readonly status: "saved"; readonly file: string }
-  | { readonly status: "saved"; readonly files: Readonly<Record<string, string>> }
-  | { readonly status: "declined" | "cancelled" | "timed_out" };
+  | { readonly status: "saved"; readonly file: string; readonly settledAt: number; readonly idempotencyKey?: string }
+  | {
+      readonly status: "saved";
+      readonly files: Readonly<Record<string, string>>;
+      readonly settledAt: number;
+      readonly idempotencyKey?: string;
+    }
+  | {
+      readonly status: "declined" | "cancelled" | "timed_out";
+      readonly settledAt: number;
+      readonly idempotencyKey?: string;
+    };
 
 function failureOutput(reason: SecretRequestFailureReason): AnswerSecretRequestOutput {
   return {
@@ -93,26 +110,32 @@ function idempotencyKey(agentId: string, clientRequestId: string): string {
 function extractAnswerValues(
   data: SecretRequestTimelineData,
   answer: Exclude<AnswerSecretRequestInput["answer"], { readonly type: "decline" }>,
-): ReadonlyArray<readonly [string | undefined, string]> | null {
+):
+  | { readonly ok: true; readonly entries: ReadonlyArray<readonly [string | undefined, string]> }
+  | { readonly ok: false; readonly reason: "fields_mismatch" | "blank_value" | "value_too_large" } {
   if (data.fields === undefined) {
-    if (!("secret" in answer)) return null;
+    if (!("secret" in answer)) return { ok: false, reason: "fields_mismatch" };
     const trimmed = answer.secret.trim();
-    if (trimmed.length === 0) return null;
-    return [[undefined, trimmed]];
+    if (trimmed.length === 0) return { ok: false, reason: "blank_value" };
+    if (trimmed.length > MAX_SECRET_VALUE_LENGTH) return { ok: false, reason: "value_too_large" };
+    return { ok: true, entries: [[undefined, trimmed]] };
   }
-  if (!("values" in answer)) return null;
+  if (!("values" in answer)) return { ok: false, reason: "fields_mismatch" };
   const { values } = answer;
-  if (Object.keys(values).length !== data.fields.length) return null;
+  if (Object.keys(values).length !== data.fields.length) {
+    return { ok: false, reason: "fields_mismatch" };
+  }
   const entries: Array<readonly [string, string]> = [];
   for (const field of data.fields) {
-    if (!Object.hasOwn(values, field.name)) return null;
+    if (!Object.hasOwn(values, field.name)) return { ok: false, reason: "fields_mismatch" };
     const raw = values[field.name];
-    if (typeof raw !== "string") return null;
+    if (typeof raw !== "string") return { ok: false, reason: "fields_mismatch" };
     const trimmed = raw.trim();
-    if (trimmed.length === 0) return null;
+    if (trimmed.length === 0) return { ok: false, reason: "blank_value" };
+    if (trimmed.length > MAX_SECRET_VALUE_LENGTH) return { ok: false, reason: "value_too_large" };
     entries.push([field.name, trimmed]);
   }
-  return entries;
+  return { ok: true, entries };
 }
 
 export function normalizeToolInput(input: RequestSecretToolInput): {
@@ -133,12 +156,21 @@ export function normalizeToolInput(input: RequestSecretToolInput): {
 } {
   const label = input.label.trim();
   if (label.length === 0) return { ok: false, error: "`label` must be a non-empty string." };
+  if (label.length > MAX_LABEL_LENGTH) {
+    return { ok: false, error: `\`label\` must be at most ${MAX_LABEL_LENGTH} characters.` };
+  }
   const reason = input.reason.trim();
   if (reason.length === 0) return { ok: false, error: "`reason` must be a non-empty string." };
+  if (reason.length > MAX_REASON_LENGTH) {
+    return { ok: false, error: `\`reason\` must be at most ${MAX_REASON_LENGTH} characters.` };
+  }
 
   let url: string | undefined;
   if (input.url !== undefined) {
     const trimmedUrl = input.url.trim();
+    if (trimmedUrl.length > MAX_URL_LENGTH) {
+      return { ok: false, error: `\`url\` must be at most ${MAX_URL_LENGTH} characters.` };
+    }
     if (trimmedUrl.length > 0) {
       const parsed = parseHttpUrl(trimmedUrl);
       if (parsed === null) {
@@ -151,6 +183,12 @@ export function normalizeToolInput(input: RequestSecretToolInput): {
   let placeholder: string | undefined;
   if (input.placeholder !== undefined) {
     const trimmed = input.placeholder.trim();
+    if (trimmed.length > MAX_PLACEHOLDER_LENGTH) {
+      return {
+        ok: false,
+        error: `\`placeholder\` must be at most ${MAX_PLACEHOLDER_LENGTH} characters.`,
+      };
+    }
     if (trimmed.length > 0) placeholder = trimmed;
   }
 
@@ -173,11 +211,20 @@ export function normalizeToolInput(input: RequestSecretToolInput): {
       if (seen.has(name)) {
         return { ok: false, error: `Duplicate field name "${name}". Field names must be unique.` };
       }
-      if (fieldLabel.length === 0) {
-        return { ok: false, error: `Field "${name}" must have a non-empty label.` };
+      if (fieldLabel.length === 0 || fieldLabel.length > MAX_LABEL_LENGTH) {
+        return {
+          ok: false,
+          error: `Field "${name}" label must be between 1 and ${MAX_LABEL_LENGTH} characters.`,
+        };
       }
       seen.add(name);
       const fieldPlaceholder = field.placeholder?.trim();
+      if (fieldPlaceholder && fieldPlaceholder.length > MAX_PLACEHOLDER_LENGTH) {
+        return {
+          ok: false,
+          error: `Field "${name}" placeholder must be at most ${MAX_PLACEHOLDER_LENGTH} characters.`,
+        };
+      }
       fields.push({
         name,
         label: fieldLabel,
@@ -190,6 +237,12 @@ export function normalizeToolInput(input: RequestSecretToolInput): {
   if (input.value !== undefined) {
     if (input.value.length === 0) {
       return { ok: false, error: "`value` must be a non-empty string." };
+    }
+    if (input.value.length > MAX_SECRET_VALUE_LENGTH) {
+      return {
+        ok: false,
+        error: `\`value\` must be at most ${MAX_SECRET_VALUE_LENGTH} characters.`,
+      };
     }
     if (fields !== undefined) {
       return { ok: false, error: "Cannot pass both `value` and `fields`." };
@@ -222,17 +275,29 @@ export function normalizeToolInput(input: RequestSecretToolInput): {
 export class SecretRequestManager {
   private readonly store: SecretFileStore;
   private readonly host: SecretRequestHost;
+  private readonly now: () => number;
+  private readonly settledTtlMs: number;
   private readonly pending = new Map<string, PendingRequest>();
   private readonly settled = new Map<string, SettledRecord>();
   private readonly idempotencyToRequestId = new Map<string, string>();
 
-  constructor(store: SecretFileStore, host: SecretRequestHost) {
+  constructor(
+    store: SecretFileStore,
+    host: SecretRequestHost,
+    options?: { readonly now?: () => number; readonly settledTtlMs?: number },
+  ) {
     this.store = store;
     this.host = host;
+    this.now = options?.now ?? (() => Date.now());
+    this.settledTtlMs = options?.settledTtlMs ?? DEFAULT_SECRET_TTL_MS;
   }
 
   get pendingCount(): number {
     return this.pending.size;
+  }
+
+  get settledCount(): number {
+    return this.settled.size;
   }
 
   async requestFromAgent(params: {
@@ -259,6 +324,8 @@ export class SecretRequestManager {
       });
       return { status: "saved", file };
     }
+
+    this.pruneSettled();
 
     if (clientRequestId !== undefined) {
       const existingId = this.idempotencyToRequestId.get(
@@ -302,11 +369,14 @@ export class SecretRequestManager {
       promise,
       resolve: resolvePromise,
       timer: null,
+      waiters: 0,
       answering: false,
       closed: false,
     };
 
     this.pending.set(requestId, entry);
+    this.pruneSettled();
+
     if (clientRequestId !== undefined) {
       this.idempotencyToRequestId.set(idempotencyKey(params.agentId, clientRequestId), requestId);
     }
@@ -315,7 +385,9 @@ export class SecretRequestManager {
       await this.host.appendTimeline(params.agentId, requestId, data);
     } catch (error) {
       this.pending.delete(requestId);
-      if (clientRequestId !== undefined) {
+      this.pruneSettled();
+
+    if (clientRequestId !== undefined) {
         this.idempotencyToRequestId.delete(idempotencyKey(params.agentId, clientRequestId));
       }
       throw new Error(
@@ -345,7 +417,7 @@ export class SecretRequestManager {
     readonly agentId: string;
     readonly label?: string;
   }): Promise<{ readonly requestId: string }> {
-    const label = params.label?.trim() || "Private secret";
+    const label = sanitizeSingleLineLabel(params.label ?? "") || "Private secret";
     const requestId = stableRequestId(params.agentId);
     const data: SecretRequestTimelineData = {
       requestId,
@@ -369,6 +441,7 @@ export class SecretRequestManager {
       promise,
       resolve: resolvePromise,
       timer: null,
+      waiters: 0,
       answering: false,
       closed: false,
     };
@@ -411,7 +484,7 @@ export class SecretRequestManager {
       this.clearEntryTimer(entry);
       this.pending.delete(entry.requestId);
       const nextStatus = entry.data.mode === "manual" ? "cancelled" : "declined";
-      this.settled.set(entry.requestId, { status: nextStatus });
+      this.recordSettled(entry, { status: nextStatus });
 
       try {
         await this.host.appendTimeline(entry.agentId, entry.requestId, {
@@ -434,10 +507,10 @@ export class SecretRequestManager {
       };
     }
 
-    const values = extractAnswerValues(entry.data, input.answer);
-    if (values === null) {
+    const extracted = extractAnswerValues(entry.data, input.answer);
+    if (!extracted.ok) {
       entry.answering = false;
-      return failureOutput("fields_mismatch");
+      return failureOutput(extracted.reason);
     }
 
     const writtenPaths: string[] = [];
@@ -446,7 +519,7 @@ export class SecretRequestManager {
 
     try {
       if (entry.data.fields === undefined) {
-        const [, secretValue] = values[0]!;
+        const [, secretValue] = extracted.entries[0]!;
         const filePath = await this.store.writeSecretFile(
           ["request", entry.agentId, entry.requestId],
           secretValue,
@@ -455,7 +528,7 @@ export class SecretRequestManager {
         fileResult = filePath;
       } else {
         filesResult = {};
-        for (const [fieldName, secretValue] of values) {
+        for (const [fieldName, secretValue] of extracted.entries) {
           const filePath = await this.store.writeSecretFile(
             ["request", entry.agentId, entry.requestId, fieldName ?? ""],
             secretValue,
@@ -476,6 +549,11 @@ export class SecretRequestManager {
       return failureOutput("agent_stopped");
     }
 
+    // Claim ownership before awaiting appendTimeline so a concurrent timeout or cancel cannot
+    // overwrite the saved row or leave orphaned files behind.
+    entry.closed = true;
+    this.pending.delete(entry.requestId);
+
     try {
       await this.host.appendTimeline(entry.agentId, entry.requestId, {
         ...entry.data,
@@ -483,27 +561,26 @@ export class SecretRequestManager {
       });
     } catch {
       await this.cleanupWrittenFiles(writtenPaths);
+      entry.closed = false;
       entry.answering = false;
+      this.pending.set(entry.requestId, entry);
       return failureOutput("record_failed");
     }
 
-    entry.closed = true;
     this.clearEntryTimer(entry);
-    this.pending.delete(entry.requestId);
 
     if (filesResult !== undefined) {
-      this.settled.set(entry.requestId, { status: "saved", files: filesResult });
+      this.recordSettled(entry, { status: "saved", files: filesResult });
       entry.resolve({ status: "saved", files: filesResult });
       return {
         ok: true,
         status: "saved",
         label: entry.data.label,
         mode: entry.data.mode,
-        files: filesResult,
       };
     }
 
-    this.settled.set(entry.requestId, { status: "saved", file: fileResult! });
+    this.recordSettled(entry, { status: "saved", file: fileResult! });
     entry.resolve({ status: "saved", file: fileResult! });
     if (entry.data.mode === "manual") {
       try {
@@ -512,7 +589,10 @@ export class SecretRequestManager {
           formatManualSecretMessage(entry.data.label, fileResult!),
         );
       } catch (error) {
-        console.error("[paseo-private-input] Could not send manual secret message:", error);
+        console.error(
+          "[paseo-private-input] Could not send manual secret message:",
+          error instanceof Error ? error.message : "unknown error",
+        );
       }
     }
     return {
@@ -520,7 +600,6 @@ export class SecretRequestManager {
       status: "saved",
       label: entry.data.label,
       mode: entry.data.mode,
-      file: fileResult!,
     };
   }
 
@@ -538,22 +617,43 @@ export class SecretRequestManager {
     entry: PendingRequest,
     signal?: AbortSignal,
   ): Promise<RequestSecretOutcome> {
+    entry.waiters += 1;
+    let decremented = false;
+    const releaseWaiter = () => {
+      if (decremented) return;
+      decremented = true;
+      entry.waiters = Math.max(0, entry.waiters - 1);
+    };
+
     if (signal === undefined) {
-      return entry.promise;
+      try {
+        return await entry.promise;
+      } finally {
+        releaseWaiter();
+      }
     }
     if (signal.aborted) {
-      await this.closePending(entry.requestId, "cancelled");
-      return entry.promise;
+      releaseWaiter();
+      if (entry.waiters === 0) {
+        await this.closePending(entry.requestId, "cancelled");
+      }
+      return { status: "cancelled", note: SECRET_REQUEST_UNSAVED_NOTE.cancelled };
     }
-    const onAbort = () => {
-      void this.closePending(entry.requestId, "cancelled");
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-    try {
-      return await entry.promise;
-    } finally {
-      signal.removeEventListener("abort", onAbort);
-    }
+    return new Promise<RequestSecretOutcome>((resolve) => {
+      const onAbort = () => {
+        releaseWaiter();
+        if (entry.waiters === 0) {
+          void this.closePending(entry.requestId, "cancelled");
+        }
+        resolve({ status: "cancelled", note: SECRET_REQUEST_UNSAVED_NOTE.cancelled });
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      void entry.promise.then((outcome) => {
+        signal.removeEventListener("abort", onAbort);
+        releaseWaiter();
+        resolve(outcome);
+      });
+    });
   }
 
   private async closePending(
@@ -566,7 +666,7 @@ export class SecretRequestManager {
     entry.closed = true;
     this.clearEntryTimer(entry);
     this.pending.delete(requestId);
-    this.settled.set(requestId, { status: reason });
+    this.recordSettled(entry, { status: reason });
 
     try {
       await this.host.appendTimeline(entry.agentId, entry.requestId, {
@@ -584,6 +684,39 @@ export class SecretRequestManager {
           ? SECRET_REQUEST_UNSAVED_NOTE.timed_out
           : SECRET_REQUEST_UNSAVED_NOTE.cancelled,
     });
+  }
+
+  private recordSettled(
+    entry: PendingRequest,
+    record:
+      | { readonly status: "saved"; readonly file: string }
+      | { readonly status: "saved"; readonly files: Readonly<Record<string, string>> }
+      | { readonly status: "declined" | "cancelled" | "timed_out" },
+  ): void {
+    const key =
+      entry.clientRequestId !== undefined
+        ? idempotencyKey(entry.agentId, entry.clientRequestId)
+        : undefined;
+    this.settled.set(entry.requestId, {
+      ...record,
+      settledAt: this.now(),
+      ...(key !== undefined ? { idempotencyKey: key } : {}),
+    });
+    this.pruneSettled();
+  }
+
+  private pruneSettled(): void {
+    const cutoff = this.now() - this.settledTtlMs;
+    for (const [requestId, record] of this.settled) {
+      if (record.settledAt >= cutoff && this.settled.size <= MAX_SETTLED_RECORDS) break;
+      this.settled.delete(requestId);
+      if (
+        record.idempotencyKey !== undefined &&
+        this.idempotencyToRequestId.get(record.idempotencyKey) === requestId
+      ) {
+        this.idempotencyToRequestId.delete(record.idempotencyKey);
+      }
+    }
   }
 
   private async replaySettled(record: SettledRecord): Promise<RequestSecretOutcome | null> {

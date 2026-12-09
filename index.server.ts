@@ -15,13 +15,16 @@ export default function contribute(server: PluginServerContext) {
   const stopSweep = store.startSweepScheduler();
 
   let latestPaseo: PluginHandlerContext["paseo"] | null = null;
+  function requirePaseo(): PluginHandlerContext["paseo"] {
+    if (latestPaseo === null) {
+      throw new Error("Daemon client is not ready");
+    }
+    return latestPaseo;
+  }
 
   const manager = new SecretRequestManager(store, {
     async appendTimeline(agentId: string, id: string, data: SecretRequestTimelineData) {
-      if (latestPaseo === null) {
-        throw new Error("Daemon client is not ready");
-      }
-      await latestPaseo.agents.ref(agentId).timeline.append({
+      await requirePaseo().agents.ref(agentId).timeline.append({
         type: "plugin",
         id,
         kind: SECRET_REQUEST_TIMELINE_KIND,
@@ -30,10 +33,7 @@ export default function contribute(server: PluginServerContext) {
       });
     },
     async sendAgentMessage(agentId: string, message: string) {
-      if (latestPaseo === null) {
-        throw new Error("Daemon client is not ready");
-      }
-      await latestPaseo.agents.ref(agentId).send(message, { activeTurnBehavior: "queue" });
+      await requirePaseo().agents.ref(agentId).send(message, { activeTurnBehavior: "queue" });
     },
     async notify({ title, body, key, agentId }) {
       await server.notifications.send({

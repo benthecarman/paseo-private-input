@@ -7,9 +7,12 @@ import { isRequestSecretToolName } from "../client/transform-tool-call.ts";
 import { SecretRequestManager, type SecretRequestHost } from "../server/secret-requests.ts";
 import { createSecretFileStore } from "../server/secret-store.ts";
 import {
+  MAX_SECRET_VALUE_LENGTH,
   buildSecretRequestAnswerInput,
   extractReasonLink,
+  formatManualSecretMessage,
   parseHttpUrl,
+  sanitizeSingleLineLabel,
   secretRequestDisplay,
   secretRequestFailureMessage,
   secretRequestInputs,
@@ -91,7 +94,7 @@ test("agent single-value request saves securely without leaking secret to timeli
     assert.equal(answerResult.ok, true);
     if (answerResult.ok) {
       assert.equal(answerResult.status, "saved");
-      assert.ok(answerResult.file);
+      assert.equal("file" in answerResult, false);
     }
 
     const outcome = await pendingPromise;
@@ -273,7 +276,7 @@ test("decline, abort, timeout, timeline rollback, and pasted value mode behave c
     // 6. Manual /secret request saves privately and sends only the file path to the agent.
     const manual = await manager.createManualRequest({
       agentId: "agent-3",
-      label: "Cloudflare token",
+      label: 'Cloudflare\n"token"',
     });
     const manualSaved = await manager.answer({
       agentId: "agent-3",
@@ -283,13 +286,83 @@ test("decline, abort, timeout, timeline rollback, and pasted value mode behave c
     assert.equal(manualSaved.ok, true);
     if (manualSaved.ok) {
       assert.equal(manualSaved.mode, "manual");
-      assert.ok(manualSaved.file);
-      assert.equal(await readFile(manualSaved.file, "utf8"), "cf-secret");
       assert.equal(fake.sentMessages.length, 1);
       assert.equal(fake.sentMessages[0]!.agentId, "agent-3");
-      assert.equal(fake.sentMessages[0]!.message.includes(manualSaved.file), true);
       assert.equal(fake.sentMessages[0]!.message.includes("cf-secret"), false);
+      assert.equal(fake.sentMessages[0]!.message.includes("\n"), false);
+      const match = /`([^`]+)`/.exec(fake.sentMessages[0]!.message);
+      assert.ok(match?.[1]);
+      assert.equal(await readFile(match[1], "utf8"), "cf-secret");
     }
+
+    // 7. Oversized value is rejected cleanly without storing.
+    const bigReq = await manager.createManualRequest({
+      agentId: "agent-3",
+      label: "Big secret",
+    });
+    const tooLarge = await manager.answer({
+      agentId: "agent-3",
+      requestId: bigReq.requestId,
+      answer: { type: "save", secret: "a".repeat(MAX_SECRET_VALUE_LENGTH + 1) },
+    });
+    assert.equal(tooLarge.ok, false);
+    if (!tooLarge.ok) assert.equal(tooLarge.reason, "value_too_large");
+    await manager.cancelAll();
+  } finally {
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("settled records prune after TTL and multi-waiter idempotent aborts preserve remaining waiter", async () => {
+  const tempRoot = await mkdtemp(path.join(os.tmpdir(), "paseo-private-input-ttl-"));
+  try {
+    let nowMs = 1_700_000_000_000;
+    const store = createSecretFileStore({ baseDir: tempRoot, now: () => nowMs });
+    const fake = createFakeHost();
+    const manager = new SecretRequestManager(store, fake.host, {
+      now: () => nowMs,
+      settledTtlMs: 1_000,
+    });
+
+    // Two concurrent callers share the same clientRequestId; aborting the first keeps the card
+    // alive for the second.
+    const ctrl1 = new AbortController();
+    const ctrl2 = new AbortController();
+    const p1 = manager.requestFromAgent({
+      agentId: "agent-9",
+      input: { label: "Shared token", reason: "Need token", clientRequestId: "same-key" },
+      signal: ctrl1.signal,
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    const p2 = manager.requestFromAgent({
+      agentId: "agent-9",
+      input: { label: "Shared token", reason: "Need token", clientRequestId: "same-key" },
+      signal: ctrl2.signal,
+    });
+    ctrl1.abort();
+    assert.equal((await p1).status, "cancelled");
+    assert.equal(manager.pendingCount, 1);
+
+    const requestId = fake.updates[0]!.id;
+    const saved = await manager.answer({
+      agentId: "agent-9",
+      requestId,
+      answer: { type: "save", secret: "shared-val" },
+    });
+    assert.equal(saved.ok, true);
+    const secondOutcome = await p2;
+    assert.equal(secondOutcome.status, "saved");
+    assert.equal(manager.settledCount, 1);
+
+    // Advance past settledTtlMs; next request prunes old settled entries.
+    nowMs += 2_000;
+    const p3 = manager.requestFromAgent({
+      agentId: "agent-9",
+      input: { label: "Fresh token", reason: "Need fresh token" },
+    });
+    assert.equal(manager.settledCount, 0);
+    await manager.cancelAll();
+    assert.equal((await p3).status, "cancelled");
   } finally {
     await rm(tempRoot, { recursive: true, force: true });
   }
@@ -363,6 +436,12 @@ test("shared helpers validate URLs, extract reason links, filter error messages,
   assert.equal(
     secretRequestFailureMessage({ ok: false, message: "This secret request was already answered." }),
     "This secret request was already answered.",
+  );
+
+  assert.equal(sanitizeSingleLineLabel('Line1\n"Line2"\t`cmd`'), "Line1 'Line2' 'cmd'");
+  assert.equal(
+    formatManualSecretMessage('My\n"Key"', "/tmp/abc").includes("\n"),
+    false,
   );
 
   assert.equal(isRequestSecretToolName("request_secret"), true);

@@ -1,6 +1,6 @@
 import { createHmac, randomBytes } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
-import { chmod, mkdir, open, readdir, readFile, rename, stat, unlink } from "node:fs/promises";
+import { chmod, lstat, mkdir, open, readdir, rename, unlink } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
@@ -35,6 +35,12 @@ export function defaultSecretStoreDir(): string {
   return path.join(home, "plugin-data", "paseo-private-input");
 }
 
+const NOFOLLOW_FLAG = typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0;
+
+function safeErrorSummary(error: unknown): string {
+  return error instanceof Error ? error.message : "unknown error";
+}
+
 function isErrnoCode(error: unknown, code: string): boolean {
   return (
     typeof error === "object" &&
@@ -67,7 +73,7 @@ export function createSecretFileStore(options: SecretFileStoreOptions = {}): Sec
       const fresh = randomBytes(32);
       const handle = await open(
         saltPath,
-        fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL,
+        fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | NOFOLLOW_FLAG,
         0o600,
       );
       try {
@@ -83,11 +89,23 @@ export function createSecretFileStore(options: SecretFileStoreOptions = {}): Sec
       if (!isErrnoCode(error, "EEXIST")) {
         throw error;
       }
-      const existing = await readFile(saltPath);
-      if (existing.length === 0) {
-        throw new Error("Secret store salt file is empty");
+      const handle = await open(saltPath, fsConstants.O_RDONLY | NOFOLLOW_FLAG);
+      try {
+        const info = await handle.stat();
+        if (!info.isFile()) {
+          throw new Error("Secret store salt path is not a regular file");
+        }
+        if (process.platform !== "win32" && (info.mode & 0o077) !== 0) {
+          await handle.chmod(0o600);
+        }
+        const existing = await handle.readFile();
+        if (existing.length === 0) {
+          throw new Error("Secret store salt file is empty");
+        }
+        return existing.toString("hex");
+      } finally {
+        await handle.close();
       }
-      return existing.toString("hex");
     }
   }
 
@@ -103,8 +121,8 @@ export function createSecretFileStore(options: SecretFileStoreOptions = {}): Sec
 
   async function fileExists(filePath: string): Promise<boolean> {
     try {
-      await stat(filePath);
-      return true;
+      const info = await lstat(filePath);
+      return info.isFile();
     } catch {
       return false;
     }
@@ -147,7 +165,7 @@ export function createSecretFileStore(options: SecretFileStoreOptions = {}): Sec
     try {
       handle = await open(
         partialPath,
-        fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL,
+        fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | NOFOLLOW_FLAG,
         0o600,
       );
       await handle.writeFile(value, "utf8");
@@ -182,8 +200,8 @@ export function createSecretFileStore(options: SecretFileStoreOptions = {}): Sec
       if (!SECRET_FILE_PATTERN.test(name)) continue;
       const fullPath = path.join(filesDir, name);
       try {
-        const info = await stat(fullPath);
-        if (info.mtimeMs > cutoff) continue;
+        const info = await lstat(fullPath);
+        if (!info.isFile() || info.mtimeMs > cutoff) continue;
         await removeFile(fullPath);
         removed += 1;
       } catch (error) {
@@ -195,11 +213,14 @@ export function createSecretFileStore(options: SecretFileStoreOptions = {}): Sec
 
   function startSweepScheduler(): () => void {
     void sweepExpired().catch((error) => {
-      console.error("[paseo-private-input] Initial secret file sweep failed:", error);
+      console.error("[paseo-private-input] Initial secret file sweep failed:", safeErrorSummary(error));
     });
     const timer = setInterval(() => {
       void sweepExpired().catch((error) => {
-        console.error("[paseo-private-input] Scheduled secret file sweep failed:", error);
+        console.error(
+          "[paseo-private-input] Scheduled secret file sweep failed:",
+          safeErrorSummary(error),
+        );
       });
     }, sweepIntervalMs);
     timer.unref?.();
